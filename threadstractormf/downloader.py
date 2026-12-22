@@ -189,6 +189,7 @@ def download_media(
     date_iso: str | None = None,
     ledger: DownloadLedger | None = None,
     adopt_existing: bool = True,
+    stop_on_restriction: bool = False,
 ) -> DownloadOutcome:
     """Download a Media to dest.
 
@@ -279,6 +280,10 @@ def download_media(
         for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
             try:
                 with client.stream("GET", media.url, headers=CDN_HEADERS) as r:
+                    if stop_on_restriction:
+                        from threadstractormf.safety import check_response
+
+                        check_response(r, media=True)
                     r.raise_for_status()
                     with tmp.open("wb") as f:
                         for chunk in r.iter_bytes(chunk_size=8192):
@@ -293,7 +298,11 @@ def download_media(
             except Exception as e:
                 last_exc = e
                 tmp.unlink(missing_ok=True)
-                if attempt < _DOWNLOAD_ATTEMPTS and is_transient_error(e):
+                if (
+                    not stop_on_restriction
+                    and attempt < _DOWNLOAD_ATTEMPTS
+                    and is_transient_error(e)
+                ):
                     wait_s = _DOWNLOAD_BACKOFF_S[
                         min(attempt - 1, len(_DOWNLOAD_BACKOFF_S) - 1)
                     ]
@@ -324,6 +333,7 @@ def download_profile_pic(
     filename_template: str | None = None,
     ledger: DownloadLedger | None = None,
     adopt_existing: bool = True,
+    stop_on_restriction: bool = False,
 ) -> DownloadOutcome:
     """Download profile pic with id f"{username}_profile"."""
     # Derivar la extension con el mismo criterio que el resto del scraper,
@@ -346,8 +356,10 @@ def download_profile_pic(
             media, dest, client=client, impersonate=impersonate, limiter=limiter,
             rate_limit=rate_limit, filename_template=filename_template, username=username,
             ledger=ledger, adopt_existing=adopt_existing,
+            stop_on_restriction=stop_on_restriction,
         )
     return download_media(
         media, dest, client=client, impersonate=impersonate, limiter=limiter,
         rate_limit=rate_limit, ledger=ledger, adopt_existing=adopt_existing,
+        stop_on_restriction=stop_on_restriction,
     )

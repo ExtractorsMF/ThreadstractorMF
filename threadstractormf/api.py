@@ -252,6 +252,7 @@ class ThreadsAPI:
         impersonate: str | None = None,
         timeout: float = 15.0,
         rate_limit_config: RateLimitConfig | None = None,
+        stop_on_restriction: bool = False,
     ):
 
         if isinstance(cookies, (str, Path)):
@@ -264,6 +265,7 @@ class ThreadsAPI:
         # caller supplying their own session) is never discarded or rebuilt.
         self._owns_client = False
         self.rate_limit_config = rate_limit_config or RateLimitConfig()
+        self.stop_on_restriction = stop_on_restriction
         self._api_limiter = ApiRateLimiter(
             rps=self.rate_limit_config.rps, enabled=self.rate_limit_config.enabled
         )
@@ -359,10 +361,13 @@ class ThreadsAPI:
         exponential backoff.
         """
         client = self._get_client()
+        if self.stop_on_restriction:
+            flag = "allow_redirects" if isinstance(client, CurlClient) else "follow_redirects"
+            kwargs[flag] = False
         if self.rate_limit_config.enabled:
             self._api_limiter.wait()
 
-        max_retries = self.rate_limit_config.max_retries
+        max_retries = 0 if self.stop_on_restriction else self.rate_limit_config.max_retries
         base = self.rate_limit_config.backoff_base
         last_exc: BaseException | None = None
 
@@ -376,6 +381,11 @@ class ThreadsAPI:
                     backoff_sleep(attempt, base=base)
                     continue
                 raise
+
+            if self.stop_on_restriction:
+                from threadstractormf.safety import check_response
+
+                check_response(resp)
 
             # Retryable status (429/5xx): honour Retry-After, else back off.
             if is_retryable_status(resp.status_code):
@@ -462,6 +472,20 @@ class ThreadsAPI:
           many profiles must still not spend unbounded time in the browser.
         """
         key = username.lstrip("@").split("/")[0]
+        if self.stop_on_restriction:
+            from threadstractormf._discovery import discover, save_template
+
+            fingerprint = self._fingerprint()
+            cached_safe = self._templates.get(key) or load_template(fingerprint, key)
+            if cached_safe is None:
+                if not self._has_session() or key in self._template_attempted:
+                    raise RuntimeError("safe discovery requires a valid Threads session")
+                self._template_attempted.add(key)
+                cached_safe = discover(key, self.cookies, guarded=True)
+                save_template(cached_safe, fingerprint, key)
+            self._templates[key] = cached_safe
+            self._template = cached_safe
+            return cached_safe
         cached_in_memory = self._templates.get(key)
         if cached_in_memory is not None:
             self._template = cached_in_memory
@@ -599,7 +623,7 @@ class ThreadsAPI:
                 if user_id:
                     self._user_id_cache[username] = user_id
 
-            if not pic:
+            if not pic and not self.stop_on_restriction:
                 # Best-effort: without a pic in the HTML, ask the browser.
                 try:
                     pic = self._fetch_profile_pic_via_playwright(username)
@@ -1181,7 +1205,11 @@ class ThreadsAPI:
                     report=report,
                     collected=collected,
                 )
-            except _StaleTemplate:
+            except _StaleTemplate as exc:
+                if self.stop_on_restriction:
+                    raise RuntimeError(
+                        "safe mode: GraphQL template rejected; no browser recapture"
+                    ) from exc
                 # The cached doc_id was refused. This is the whole reason
                 # the template is captured rather than hardcoded: capture a
                 # fresh one and walk again. Bounded by
@@ -1227,6 +1255,8 @@ class ThreadsAPI:
                 _finish_report(report, out)
                 return out
         except Exception as exc:
+            if self.stop_on_restriction:
+                raise
             # The cursor walk can fail several pages in. Anything already
             # collected is still valid output, so keep it and only fall back to
             # the DOM scraper when we came away empty-handed.
@@ -1240,6 +1270,11 @@ class ThreadsAPI:
                 f"GraphQL API path unavailable ({detail}); "
                 "falling back to the Playwright scraper, which is slower."
             )
+        if self.stop_on_restriction:
+            # Even an empty, successful API walk must not open Playwright:
+            # its network responses are not covered by check_response().
+            _finish_report(report, collected)
+            return collected
         # Fallback DOM robusto
         report.used_fallback = True
         # Still pessimistic on purpose. The scroll walk can only say it stopped

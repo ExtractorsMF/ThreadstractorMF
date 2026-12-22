@@ -8,7 +8,7 @@ Threads media downloader — Python library + CLI, gallery-dl/yt-dlp compatible 
 - Compact memory: `docs/memory/architecture.md`, `docs/memory/decisions.md`, `docs/memory/state.md`, `docs/memory/conventions.md`, `docs/memory/testing.md`.
 - Detailed docs: `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/SECURITY.md`, `docs/PRIVACY.md`, `docs/GIT_WORKFLOW.md`, `docs/DECISIONS.md`.
 - LLM indexes: `llms.txt`, `llms-full.txt`.
-- Agent instructions: `AGENTS.md`.
+- Agent instructions: `../AGENTS.md` (workspace root).
 - Last documentation review: 2026-11-03.
 
 ## Stack
@@ -22,6 +22,16 @@ uv pip install -e ".[dev]"          # dev
 uv pip install -e ".[antibot]"      # TLS impersonation
 uv pip install -e ".[browser]"      # Playwright + cookies
 ```
+
+## Safe orchestration
+
+`--stop-on-restriction` is intended for schedulers: it sends at most one
+request per API/CDN operation, stops at HTTP 401/403/429 or a detected account
+challenge, and exits nonzero without retrying. On a cache miss, a signed-in
+session and Playwright Chromium allow one guarded discovery pass. It serializes
+requests and captures the media query before submission. DOM fallback is off.
+API redirects are not followed automatically. Login and challenge redirects
+stop the run; `Retry-After` is reported in seconds when available.
 
 ## Quickstart
 

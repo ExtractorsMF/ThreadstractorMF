@@ -362,7 +362,66 @@ def _parse_variables(raw: str | None) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def discover(username: str, cookies: Any) -> RequestTemplate:
+class _GuardedRoutes:
+    """Serialize discovery traffic. A route callback can re-enter during fetch()."""
+
+    def __init__(self, captured: list[dict[str, str]]) -> None:
+        from collections import deque
+
+        self.pending: deque[Any] = deque()
+        self.captured = captured
+        self.error: BaseException | None = None
+        self.busy = False
+
+    def __call__(self, route: Any) -> None:
+        from types import SimpleNamespace
+
+        from threadstractormf.safety import SiteRestriction, check_response
+
+        self.pending.append(route)
+        if self.busy:
+            return
+        self.busy = True
+        try:
+            while self.pending:
+                current = self.pending.popleft()
+                if self.error or self.captured:
+                    current.abort()
+                    continue
+                try:
+                    request = current.request
+                    if request.resource_type not in ("document", "script", "xhr", "fetch"):
+                        current.abort()
+                        continue
+                    data = request.post_data or ""
+                    endpoint = request.url.split("?")[0].rstrip("/")
+                    if endpoint == _GRAPHQL_PATH and MEDIA_QUERY_NAME in data:
+                        # Capture only. The API client will submit this operation once.
+                        self.captured.append({k: v[0] for k, v in parse_qs(data).items()})
+                        current.abort()
+                        continue
+                    # Playwright defaults to zero retries (also on versions <1.46).
+                    response = current.fetch(max_redirects=0, timeout=15000)
+                    try:
+                        view = SimpleNamespace(
+                            status_code=response.status, headers=response.headers
+                        )
+                        check_response(view)
+                        if request.resource_type != "script":
+                            view.text = response.text()
+                            check_response(view)
+                        current.fulfill(response=response)
+                    finally:
+                        response.dispose()
+                except (SiteRestriction, Exception) as exc:
+                    # Surface the original failure outside Playwright's callback.
+                    self.error = exc
+                    current.abort()
+        finally:
+            self.busy = False
+
+
+def discover(username: str, cookies: Any, *, guarded: bool = False) -> RequestTemplate:
     """Capture a replayable template by watching the web app's own request.
 
     Raises RuntimeError when no matching request was observed — the caller
@@ -381,7 +440,9 @@ def discover(username: str, cookies: Any) -> RequestTemplate:
             args=chromium_launch_args(),
         )
         try:
-            context = browser.new_context(user_agent=_UA)
+            context = browser.new_context(
+                user_agent=_UA, service_workers="block" if guarded else "allow"
+            )
             pw = to_playwright_cookies(cookies)
             if pw:
                 # Best effort: an anonymous capture is still useful, it just
@@ -389,7 +450,8 @@ def discover(username: str, cookies: Any) -> RequestTemplate:
                 try:
                     context.add_cookies(cast("Any", pw))
                 except Exception:
-                    pass
+                    if guarded:
+                        raise
             page = context.new_page()
 
             def on_request(request: Any) -> None:
@@ -403,18 +465,26 @@ def discover(username: str, cookies: Any) -> RequestTemplate:
                     return
                 captured.append({k: v[0] for k, v in parse_qs(post_data).items()})
 
-            page.on("request", on_request)
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            # The profile tab fires its own query on load; the wait is generous
-            # because a slow first paint must not read as "no query happened".
-            page.wait_for_timeout(8000)
-            # One scroll in case the first page was served from cache and the
-            # query only fires on the next batch.
-            try:
-                page.mouse.wheel(0, 4000)
-                page.wait_for_timeout(3000)
-            except Exception:
-                pass
+            if guarded:
+                routes = _GuardedRoutes(captured)
+                context.route("**/*", routes)
+                try:
+                    page.goto(url, wait_until="commit", timeout=45000)
+                    deadline = time.monotonic() + 30
+                    while not captured and not routes.error and time.monotonic() < deadline:
+                        page.wait_for_timeout(100)
+                finally:
+                    if routes.error:
+                        raise routes.error
+            else:
+                page.on("request", on_request)
+                page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(8000)
+                try:
+                    page.mouse.wheel(0, 4000)
+                    page.wait_for_timeout(3000)
+                except Exception:
+                    pass
         finally:
             browser.close()
 

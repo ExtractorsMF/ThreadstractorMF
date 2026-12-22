@@ -188,6 +188,10 @@ def main(
         "--get-urls",
         help="Print the media URLs instead of downloading (dry run)",
     ),
+    stop_on_restriction: bool = typer.Option(
+        False, "--stop-on-restriction",
+        help="Fail closed on site restrictions; disable retries and browser fallback",
+    ),
 ) -> None:
     """Download Threads media by post_id."""
     # normalize @user — supports threads.net and threads.com, URL or @handle
@@ -277,6 +281,7 @@ def main(
         archive=archive,
         no_adopt_existing=no_adopt_existing,
         get_urls=get_urls,
+        stop_on_restriction=stop_on_restriction,
     )
 
 
@@ -299,8 +304,10 @@ def _execute_scrape(
     archive: bool,
     no_adopt_existing: bool,
     get_urls: bool,
+    stop_on_restriction: bool = False,
 ) -> None:
     from threadstractormf.client import Threadscraper
+    from threadstractormf.safety import SiteRestriction
 
     scraper = Threadscraper(
         cookies=cookies_arg,
@@ -310,6 +317,7 @@ def _execute_scrape(
         cooldown_after_100_ms=batch_cooldown,
         rps=rps,
         archive=archive,
+        stop_on_restriction=stop_on_restriction,
     )
     adopt_existing = not no_adopt_existing
     # resolve directory_template -> final dest
@@ -375,7 +383,8 @@ def _execute_scrape(
                 # `media` and broke the identity the summary is read by.
                 # Reported on its own line instead.
                 report.profile_pic = outcome.path is not None
-                console.print(f"  {username}_profile -> {outcome.path}", soft_wrap=True)
+                if not stop_on_restriction or outcome.status is DownloadStatus.DOWNLOADED:
+                    console.print(f"  {username}_profile -> {outcome.path}", soft_wrap=True)
             except Exception:
                 pass
         for post in posts:
@@ -404,7 +413,8 @@ def _execute_scrape(
                         adopt_existing=adopt_existing,
                     )
                     _count(outcome, report)
-                    console.print(f"  {media.id} -> {outcome.path}", soft_wrap=True)
+                    if not stop_on_restriction or outcome.status is DownloadStatus.DOWNLOADED:
+                        console.print(f"  {media.id} -> {outcome.path}", soft_wrap=True)
                 except Exception as e:
                     report.failed += 1
                     # un media fallido (URL firmada expirada, 403 CDN, red)
@@ -419,6 +429,9 @@ def _execute_scrape(
             _report_scrape(report)
 
 
+    except SiteRestriction as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
     finally:
         scraper.close()
 

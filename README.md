@@ -23,6 +23,16 @@ uv pip install -e ".[antibot]"      # TLS impersonation
 uv pip install -e ".[browser]"      # Playwright + cookies
 ```
 
+## Safe orchestration
+
+`--stop-on-restriction` is intended for schedulers: it sends at most one
+request per API/CDN operation, stops at HTTP 401/403/429 or a detected account
+challenge, and exits nonzero without retrying. On a cache miss, a signed-in
+session and Playwright Chromium allow one guarded discovery pass. It serializes
+requests and captures the media query before submission. DOM fallback is off.
+API redirects are not followed automatically. Login and challenge redirects
+stop the run; `Retry-After` is reported in seconds when available.
+
 ## Quickstart
 
 Library:

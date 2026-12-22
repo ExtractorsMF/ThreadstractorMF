@@ -55,6 +55,7 @@ class Threadscraper:
         cooldown_after_100_ms: int = 120000,
         rps: float = 0.5,
         archive: bool = False,
+        stop_on_restriction: bool = False,
     ):
         if isinstance(cookies, (str, Path)):
             cookies = load_netscape_cookies(cookies)
@@ -66,6 +67,7 @@ class Threadscraper:
         # Download ledger, keyed by (post_id, index) so a corrected extension or
         # a different filename template never re-downloads an existing archive.
         self.archive = archive
+        self.stop_on_restriction = stop_on_restriction
         self._ledgers: dict[str, DownloadLedger] = {}
         self._download_client: Any = None
         from threadstractormf.rate_limit import BatchCooldownLimiter, RateLimitConfig
@@ -84,7 +86,8 @@ class Threadscraper:
             enabled=rate_limit,
         )
         self.api = ThreadsAPI(
-            cookies, impersonate=impersonate, timeout=timeout, rate_limit_config=cfg
+            cookies, impersonate=impersonate, timeout=timeout, rate_limit_config=cfg,
+            stop_on_restriction=stop_on_restriction,
         )
 
     # --- API delegada ---
@@ -136,6 +139,7 @@ class Threadscraper:
             date_iso=date_iso,
             ledger=self._ledger_for(dest),
             adopt_existing=adopt_existing,
+            stop_on_restriction=self.stop_on_restriction,
         )
 
     def _ledger_for(self, dest: str | Path) -> DownloadLedger | None:
@@ -203,6 +207,7 @@ class Threadscraper:
             rate_limit=self.rate_limit,
             filename_template=filename_template,
             ledger=self._ledger_for(dest),
+            stop_on_restriction=self.stop_on_restriction,
         )
 
     def close(self) -> None:

@@ -133,6 +133,10 @@ class _CurlStreamResponse:
     def status_code(self) -> int:
         return int(self._resp.status_code)
 
+    @property
+    def headers(self) -> Any:
+        return self._resp.headers
+
     def raise_for_status(self) -> None:
         self._resp.raise_for_status()
 
@@ -280,4 +284,3 @@ def to_playwright_cookies(jar: Any) -> list[dict[str, Any]]:
         except Exception:
             continue
     return out
-

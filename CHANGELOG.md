@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.0 — Unreleased
+## 1.5.0
 
 - Add `--stop-on-restriction` for single-attempt downloads, guarded template
   discovery and immediate failure on access restrictions or challenges.

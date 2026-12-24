@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 import threadstractormf.downloader as dl
+from threadstractormf._internal.download.paths import media_filename
 from threadstractormf.downloader import CONTENT_DIRS, _split_subfolder, download_media
 from threadstractormf.models import Media
 
@@ -66,6 +67,17 @@ def test_video_in_a_photos_directory_is_not_moved():
 
 def test_content_dirs_is_the_documented_set():
     assert CONTENT_DIRS == frozenset({"photos", "videos", "profile", "posts"})
+
+
+def test_avatar_template_ignores_date_but_normal_posts_keep_it():
+    avatar = _media("user_profile")
+    template = "{date:%Y%m%d}_{media_id}.{extension}"
+    assert media_filename(
+        avatar, template, username="user", date_iso="2026-01-02T00:00:00Z"
+    ) == "user_profile.jpg"
+    assert media_filename(
+        _media(), template, username="user", date_iso="2026-01-02T00:00:00Z"
+    ).startswith("20260102_")
 
 
 # --- end to end -------------------------------------------------------------

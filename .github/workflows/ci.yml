@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 
 jobs:
@@ -34,3 +34,28 @@ jobs:
 
       - name: Tests (pytest)
         run: uv run pytest -q
+
+      - name: Build wheel and source distribution
+        run: uv build
+
+      - name: Check source distribution omits agent files
+        run: |
+          uv run --no-sync python - <<'PY'
+          import glob
+          import tarfile
+
+          archives = glob.glob("dist/*.tar.gz")
+          assert len(archives) == 1, archives
+          with tarfile.open(archives[0]) as source:
+              assert not any("/.agents/" in path for path in source.getnames())
+          PY
+
+      - name: Smoke test installed wheel (core dependencies only)
+        run: |
+          uv venv --python "${{ matrix.python-version }}" "$RUNNER_TEMP/threadstractormf-smoke"
+          uv pip install --python "$RUNNER_TEMP/threadstractormf-smoke/bin/python" dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/threadstractormf-smoke/bin/python" -c \
+            'import sys, threadstractormf.api, threadstractormf.cli, threadstractormf.downloader; assert "playwright" not in sys.modules and "curl_cffi" not in sys.modules'
+          "$RUNNER_TEMP/threadstractormf-smoke/bin/threadstractormf" --version
+          "$RUNNER_TEMP/threadstractormf-smoke/bin/threadstractormf" --help > /dev/null

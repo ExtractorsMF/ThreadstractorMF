@@ -16,56 +16,57 @@ post_id mapping: post.code if present else raw pk. Media.id = post_id / post_id_
 
 from __future__ import annotations
 
-import random
-import re
 import sys
-import time
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 
-from threadstractormf._backend import (
-    CurlClient,
-    chromium_launch_args,
-    is_retryable_status,
-    is_transient_error,
-    to_playwright_cookies,
-)
 from threadstractormf._discovery import (
     RequestTemplate,
-    build_body,
     clear_template,
     discover_and_cache,
     load_template,
     session_fingerprint,
 )
-from threadstractormf._parsing import (
-    _guess_ext,
-    _parse_post_node,
-    _parse_profile_html,
-    _walk_xhr_videos,
+from threadstractormf._internal.scrape.browser_profile import fetch_profile_pic
+from threadstractormf._internal.scrape.browser_scrape import scrape_browser_posts
+from threadstractormf._internal.scrape.graphql import _NonJsonResponse, walk_graphql
+from threadstractormf._internal.scrape.graphql import _StaleTemplate as _StaleTemplate
+from threadstractormf._internal.scrape.orchestrator import scrape_posts
+from threadstractormf._internal.scrape.profile import (
+    build_profile,
+    parse_profile,
+    profile_html,
+    resolve_user_id,
+)
+from threadstractormf._internal.scrape.report import (
+    DomScrape,
+    ScrapeReport,
+    _finish_report,
+    coerce_dom,
+)
+from threadstractormf._internal.scrape.transport import (
+    build_client,
+    graphql_headers,
+    request_with_rate_limit,
 )
 
 # Re-exported for backwards compat (tests import these from here).
+from threadstractormf._parsing import _guess_ext as _guess_ext
+from threadstractormf._parsing import _parse_post_node as _parse_post_node  # noqa: F401
+from threadstractormf._parsing import _parse_profile_html
 from threadstractormf._parsing import _pick_best_image as _pick_best_image  # noqa: F401
 from threadstractormf._parsing import _pick_best_video as _pick_best_video  # noqa: F401
-from threadstractormf.auth import get_csrf_token, load_netscape_cookies
-from threadstractormf.models import Media, Post, Profile, extract_post_id
-from threadstractormf.rate_limit import (
-    ApiRateLimiter,
-    RateLimitConfig,
-    backoff_sleep,
-    parse_retry_after,
-)
+from threadstractormf.auth import load_netscape_cookies
+from threadstractormf.models import Media as Media
+from threadstractormf.models import Post, Profile
+from threadstractormf.rate_limit import ApiRateLimiter, RateLimitConfig
 
 # The GraphQL endpoint. The request's parameters — doc_id above all — are not
 # hardcoded here: see threadstractormf._discovery, which captures them from the
 # live web app. A hardcoded doc_id is exactly what rotted in 1.2.0.
 _GRAPHQL_URL = "https://www.threads.com/graphql/query"
-_X_IG_APP_ID = "238260118697367"
-_X_ASBD_ID = "129477"
 
 # Posts requested per GraphQL round trip. Kept at the value Threads was
 # observed to serve; pagination (see get_posts) walks the cursor instead of
@@ -98,102 +99,6 @@ def _warn(message: str) -> None:
     parses, so anything informational must go to stderr instead.
     """
     print(f"threadstractormf: {message}", file=sys.stderr, flush=True)
-
-
-@dataclass
-class ScrapeReport:
-    """Counters for one get_posts() call.
-
-    A scrape that silently returns a fraction of a profile is indistinguishable
-    from a complete one unless the numbers are kept: the GraphQL path can die
-    into the DOM fallback, posts can be dropped as reposts or for failing to
-    parse, and the cursor walk can stop early. All of that used to be invisible
-    — a 4-post scrape looked exactly like a complete one.
-    """
-
-    posts: int = 0
-    media: int = 0
-    unparsed: int = 0
-    reposts_skipped: int = 0
-    no_media: int = 0
-    pages_fetched: int = 0
-    truncated: bool = False
-    stop_reason: str = ""
-    used_fallback: bool = False
-    # Why the *browser* scraper stopped, when it is the one that produced the
-    # output. Kept apart from stop_reason because the two describe different
-    # walks: stop_reason belonged to the GraphQL attempt that already handed
-    # over, and leaving it there made the summary blame the API for a walk the
-    # browser scraper ended.
-    fallback_reason: str = ""
-    api_error: str = ""
-    limit: int | None = None
-    # Filled in by the CLI as the media loop runs: download_media reports
-    # whether it fetched bytes or merely recognised an existing file.
-    downloaded: int = 0
-    skipped: int = 0
-    failed: int = 0
-    # Media present in the scrape but excluded by --photos-only/--videos-only.
-    # Exists so the summary can add up: `media` counts everything scraped while
-    # downloaded+skipped+failed only counts what was acted on, and the gap used
-    # to look like files silently going missing.
-    filtered: int = 0
-    # Whether the profile avatar was fetched. It is not one of the posts' media,
-    # so it is reported apart from the tally rather than inside it.
-    profile_pic: bool = False
-
-
-@dataclass
-class DomScrape:
-    """What the browser scraper produced, and why it stopped.
-
-    The fallback used to hand back a bare list, so "reached the end of the
-    timeline" and "ran out of scrolls" were indistinguishable to the caller —
-    and the report carried whatever reason the failed API attempt had left
-    behind.
-    """
-
-    posts: list[Any] = field(default_factory=list)
-    # Proven only by the scroll loop ending on a break. False means the ceiling
-    # was hit, which is truncation rather than completion.
-    exhausted: bool = False
-    reason: str = ""
-
-
-def coerce_dom(value: Any) -> DomScrape:
-    """Accept either a DomScrape or the plain lists the test stubs return.
-
-    Thirty-odd tests stub the fallback with ``[]`` or ``["DOM"]``; without this
-    every one of them would break on an unrelated change.
-    """
-    if isinstance(value, DomScrape):
-        return value
-    return DomScrape(posts=list(value) if value else [])
-
-
-class _NonJsonResponse(Exception):
-    """The GraphQL endpoint answered with the web app instead of JSON."""
-
-
-class _StaleTemplate(Exception):
-    """The captured request template no longer resolves; rediscover it.
-
-    Distinct from every other failure because it is *recoverable*: the cached
-    doc_id is simply out of date, and capturing a fresh one is enough. Raising
-    here rather than silently retrying keeps the recovery in one place, where it
-    can be bounded — one rediscovery per scrape, never a loop.
-    """
-
-
-def _finish_report(report: ScrapeReport, posts: list[Any]) -> None:
-    """Fill the derived counters once the post list is final.
-
-    Tolerates non-Post entries: tests stub the DOM fallback with sentinels, and
-    a diagnostic helper must not be the thing that breaks them.
-    """
-    report.posts = len(posts)
-    report.media = sum(len(getattr(p, "media", ())) for p in posts)
-    report.no_media = sum(1 for p in posts if not getattr(p, "media", ()))
 
 
 # Pacing for the DOM fallback's scroll walk. See the loop in
@@ -288,7 +193,6 @@ class ThreadsAPI:
         self.last_report = ScrapeReport()
 
     def _headers(self) -> dict[str, str]:
-        csrf = get_csrf_token(self.cookies) or ""
         # The captured template carries the lsd the request was built with, and
         # it must agree with the body's lsd: Threads pairs the two. Prefer the
         # template's; fall back to the one parsed off the profile page.
@@ -297,22 +201,7 @@ class ThreadsAPI:
             lsd = self._template.params.get("lsd", "")
         if not lsd:
             lsd = self._lsd or ""
-        h = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "X-CSRFToken": csrf,
-            "X-IG-App-ID": _X_IG_APP_ID,
-            "X-ASBD-ID": _X_ASBD_ID,
-            "Referer": "https://www.threads.com/",
-            "X-FB-LSD": lsd,
-            "Sec-Fetch-Site": "same-origin",
-            "Sec-Fetch-Mode": "cors",
-        }
-        return h
+        return graphql_headers(self.cookies, lsd)
 
     def _get_client(self) -> Any:
         """Return the shared HTTP client.
@@ -323,28 +212,11 @@ class ThreadsAPI:
         if self._client:
             return self._client
         self._owns_client = True
-        if self.impersonate:
-            # curl_cffi takes (connect, total): the read budget must cover a
-            # whole GraphQL response, so scale it off the public `timeout`.
-            self._client = CurlClient(
-                impersonate=self.impersonate,
-                cookies=self.cookies,
-                headers=self._headers(),
-                connect_timeout=5.0,
-                total_timeout=max(30.0, self.timeout * 2),
-            )
-            return self._client
-        # fine-grained: connect fast-fails at 5s; read uses the public
-        # `timeout` param (per-chunk, so slow-but-active responses survive)
-        site_timeout = httpx.Timeout(
-            connect=5.0, read=self.timeout, write=10.0, pool=5.0
-        )
-        self._client = httpx.Client(
+        self._client = build_client(
+            impersonate=self.impersonate,
             cookies=self.cookies,
             headers=self._headers(),
-            timeout=site_timeout,
-            follow_redirects=True,
-            http2=True,
+            timeout=self.timeout,
         )
         return self._client
 
@@ -360,62 +232,11 @@ class ThreadsAPI:
         Honours ``Retry-After`` when the server sends it, otherwise falls back to
         exponential backoff.
         """
-        client = self._get_client()
-        if self.stop_on_restriction:
-            flag = "allow_redirects" if isinstance(client, CurlClient) else "follow_redirects"
-            kwargs[flag] = False
-        if self.rate_limit_config.enabled:
-            self._api_limiter.wait()
-
-        max_retries = 0 if self.stop_on_restriction else self.rate_limit_config.max_retries
-        base = self.rate_limit_config.backoff_base
-        last_exc: BaseException | None = None
-
-        for attempt in range(max_retries + 1):
-            try:
-                resp = client.request(method, url, **kwargs)
-            except Exception as exc:  # noqa: BLE001 - re-classified below
-                # Transport-level failure (DNS, timeout, TLS, reset...).
-                if attempt < max_retries and is_transient_error(exc):
-                    last_exc = exc
-                    backoff_sleep(attempt, base=base)
-                    continue
-                raise
-
-            if self.stop_on_restriction:
-                from threadstractormf.safety import check_response
-
-                check_response(resp)
-
-            # Retryable status (429/5xx): honour Retry-After, else back off.
-            if is_retryable_status(resp.status_code):
-                if resp.status_code == 429:
-                    # Tell the limiter the server objected, so every later
-                    # request spaces out even after this one succeeds.
-                    self._api_limiter.penalize()
-                if attempt < max_retries:
-                    retry_after = parse_retry_after(dict(resp.headers))
-                    if retry_after is not None:
-                        time.sleep(retry_after)
-                    else:
-                        backoff_sleep(attempt, base=base)
-                    continue
-                last_exc = None
-                resp.raise_for_status()  # out of retries: surface the failure
-                return resp  # pragma: no cover - raise_for_status always raises
-
-            # 2xx/3xx, or a permanent 4xx: raise_for_status() raises right away
-            # for the latter, which is exactly what we want.
-            resp.raise_for_status()
-            self._api_limiter.relax()
-            return resp
-
-        # The loop only falls through when every attempt hit a retryable status
-        # and max_retries is exhausted on the last one (handled above), so this
-        # is only reachable if max_retries is negative.
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError("request failed without an exception")
+        return request_with_rate_limit(
+            self._get_client(), method, url, limiter=self._api_limiter,
+            config=self.rate_limit_config,
+            stop_on_restriction=self.stop_on_restriction, **kwargs,
+        )
 
     def _profile_html(self, username: str) -> str | None:
         """Fetch and cache the profile page for ``username``.
@@ -423,20 +244,7 @@ class ThreadsAPI:
         Shared by user-id resolution and the profile lookup so that a scrape
         which does both (the CLI does) pays for a single request instead of two.
         """
-        if not username or not re.fullmatch(r"[A-Za-z0-9._]+", username):
-            return None
-        cached = self._profile_cache.get(username)
-        if cached is not None:
-            return cached
-        try:
-            resp = self._request_with_rate_limit(
-                "GET", f"https://www.threads.com/@{username}"
-            )
-        except Exception:
-            return None
-        html = str(resp.text)
-        self._profile_cache[username] = html
-        return html
+        return profile_html(username, self._profile_cache, self._request_with_rate_limit)
 
     def _has_session(self) -> bool:
         """Whether these cookies identify a logged-in account.
@@ -595,33 +403,22 @@ class ThreadsAPI:
         clear_template(self._fingerprint(), username)
 
     def _resolve_user_id(self, username: str) -> str:
-        if username in self._user_id_cache:
-            return self._user_id_cache[username]
-
-        html = self._profile_html(username)
-        if html is not None:
-            user_id, lsd, _pic = _parse_profile_html(html)
-            if user_id:
-                self._user_id_cache[username] = user_id
-                if lsd:
-                    self._lsd = lsd
-                return user_id
-            # No userID: fall through to the DOM scraper rather than burning a
-            # GraphQL call on an id we already know is unreliable.
-        raise ValueError(f"could not resolve userID for @{username}")
+        user_id, lsd = resolve_user_id(
+            username, self._user_id_cache, self._profile_html, _parse_profile_html,
+        )
+        if lsd:
+            self._lsd = lsd
+        return user_id
 
     def get_profile(self, username: str) -> Profile:
         username = username.lstrip("@").split("/")[0]
         try:
             html = self._profile_html(username)
-            user_id = lsd = pic = None
-            if html is not None:
-                user_id, lsd, pic = _parse_profile_html(html)
-                if lsd:
-                    self._lsd = lsd
-                # Seed the cache so get_posts() can skip its own page fetch.
-                if user_id:
-                    self._user_id_cache[username] = user_id
+            user_id, lsd, pic = parse_profile(
+                html, username, self._user_id_cache, _parse_profile_html,
+            )
+            if lsd:
+                self._lsd = lsd
 
             if not pic and not self.stop_on_restriction:
                 # Best-effort: without a pic in the HTML, ask the browser.
@@ -633,66 +430,14 @@ class ThreadsAPI:
                         f"({exc.__class__.__name__}); continuing without it"
                     )
 
-            profile_pic_media = None
-            if pic:
-                from threadstractormf.models import sanitize_filename
-
-                stem = f"{sanitize_filename(username)}_profile"
-                profile_pic_media = Media(
-                    id=stem,
-                    post_id=stem,
-                    index=1,
-                    type="image",
-                    url=pic,
-                    ext=_guess_ext(pic),
-                )
-            return Profile(
-                username=username,
-                user_id=user_id,
-                profile_pic_url=pic,
-                profile_pic_media=profile_pic_media,
-            )
+            return build_profile(username, user_id, pic, guess_ext=_guess_ext)
         except Exception as e:
             raise RuntimeError(f"get_profile failed for @{username}: {e}") from e
 
     def _fetch_profile_pic_via_playwright(self, username: str) -> str | None:
-        if not username or not re.fullmatch(r"[A-Za-z0-9._]+", username):
-            return None
-        try:
-            # Optional enrichment: a missing browser here is not fatal, the caller
-            # just gets no avatar. Warn instead of failing silently.
-            _require_playwright()
-            from playwright.sync_api import sync_playwright
-
-            # NB: the leading dot on the cookie domain must survive — Chromium
-            # would otherwise treat every cookie as host-only and send nothing
-            # to www.threads.com, leaving the browser logged out.
-            pw = to_playwright_cookies(self.cookies)
-            with sync_playwright() as p:
-                b = p.chromium.launch(
-                    headless=True,
-                    args=chromium_launch_args(),
-                )
-                ctx = b.new_context(
-                    user_agent=(
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                    )
-                )
-                if pw:
-                    ctx.add_cookies(cast("Any", pw))
-                page = ctx.new_page()
-                page.goto(f"https://www.threads.com/@{username}", wait_until="domcontentloaded")
-                page.wait_for_timeout(3000)
-                pic = page.evaluate(
-                    """() => document.querySelector('img[src*="t51.2885-19"]')?.src
-                        || document.querySelector('img[src*="s150x150"][src*="profile"]')?.src
-                        || null"""
-                )
-                b.close()
-                return str(pic) if pic else None
-        except Exception:
-            return None
+        return fetch_profile_pic(
+            username, self.cookies, require_playwright=_require_playwright,
+        )
 
     def _fetch_posts_via_playwright(
         self,
@@ -701,294 +446,15 @@ class ThreadsAPI:
         *,
         authenticated: bool = _PROFILE_FALLBACK_AUTHENTICATED,
     ) -> DomScrape:
-        """Read the profile with a browser.
-
-        Returns a :class:`DomScrape` rather than a bare list so the caller can
-        tell "the timeline ended" from "we hit the scroll ceiling" — the two
-        look identical in the posts and mean the opposite thing about coverage.
-        """
-        from collections import defaultdict
-
-        _require_playwright()
-        from playwright.sync_api import sync_playwright
-
-        # See _PROFILE_FALLBACK_AUTHENTICATED: an anonymous context reads the
-        # whole profile, a logged-in one is served a truncated view.
-        pw = to_playwright_cookies(self.cookies) if authenticated else []
-        posts: list[Post] = []
-        # XHR capture: threads ships media JSON (incl video_versions) via its own
-        # api responses while scrolling; late posts are ONLY available here,
-        # never serialized into document HTML.
-        captured: list[Any] = []
-
-        def _on_response(resp: Any) -> None:
-            try:
-                ct = resp.headers.get("content-type", "")
-                if "json" not in ct:
-                    return
-                u = resp.url.lower()
-                if "graphql" not in u and "/api/" not in u:
-                    return
-                captured.append(resp.json())
-            except Exception:
-                pass
-
-        with sync_playwright() as p:
-            b = p.chromium.launch(
-                    headless=True,
-                    args=chromium_launch_args(),
-                )
-            ctx = b.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                )
-            )
-            if pw:
-                try:
-                    ctx.add_cookies(cast("Any", pw))
-                except Exception:
-                    pass
-            page = ctx.new_page()
-            page.on("response", _on_response)
-            page.goto(f"https://www.threads.com/@{username}/media", wait_until="domcontentloaded")
-            # human-like jitter: fixed intervals look robotic to bot detection
-            initial_wait_ms = random.uniform(2800, 3600)
-            page.wait_for_timeout(initial_wait_ms)
-            # scroll patiently: stop only after several consecutive empty rounds
-            # (threads lazy-loads with delay; waits carry jitter for stealth).
-            # Two empty rounds at ~1.8s was not enough patience: the page had
-            # simply not finished fetching, so the walk declared the profile
-            # finished after the first viewport and returned 4 posts out of a
-            # much longer timeline without any warning.
-            max_scrolls = 60
-            empty_rounds_limit = 5
-            seen_permalinks: set[str] = set()
-            empty_rounds = 0
-            prev_time_count = 0
-            data: list[dict[str, Any]] = []
-            # Why the walk ended. The three exits below used to be
-            # indistinguishable: "the profile ran out", "the caller wanted less"
-            # and "we hit the ceiling" all left the caller with the same list
-            # and no explanation, so the summary ended up quoting the reason the
-            # *API* attempt had failed. The scroll ceiling is the one that
-            # actually means truncation, and it is the for/else below.
-            reason = ""
-            for scroll in range(max_scrolls):
-                page.mouse.wheel(0, 4000)
-                # Per-scroll pacing is what decides whether the profile is read
-                # in full. v1.0.1 waited 3000ms per scroll and needed 3 empty
-                # rounds to stop; 91a3a45 ("jittered waits") cut the wait to
-                # 1350-2250ms and the threshold to 2, and the scrape has
-                # returned only the first viewport ever since — 4 of 9 posts,
-                # silently. Threads needs well over 1.8s to render the next
-                # batch, so a shorter wait reads "nothing new" as "no more
-                # posts" and stops early.
-                #
-                # The jitter is kept, but only where it was never the problem:
-                # the first scrolls, which is what a bot detector actually
-                # samples. Deep into the walk, coverage wins.
-                if scroll < _SCROLL_JITTER_SCROLLS:
-                    scroll_wait_ms = random.uniform(_SCROLL_WAIT_MS, _SCROLL_WAIT_MS * 1.6)
-                else:
-                    scroll_wait_ms = _SCROLL_WAIT_MS
-                page.wait_for_timeout(scroll_wait_ms)
-                time_count = page.evaluate(
-                    "() => document.querySelectorAll('time[datetime]').length"
-                )
-                if time_count == prev_time_count:
-                    empty_rounds += 1
-                    if empty_rounds >= empty_rounds_limit:
-                        # The walk believes it reached the end of the timeline.
-                        # "Believes" is doing real work here: this is a heuristic
-                        # on rendering, and it is the one that once truncated 9
-                        # posts to 4 in silence.
-                        reason = _STOP_RENDERING_REASON
-                        break
-                    # skip the heavy extraction when nothing new rendered
-                    continue
-                else:
-                    empty_rounds = 0
-                prev_time_count = time_count
-                # check if new posts loaded
-                data = page.evaluate(r"""() => {
-                    // Limitar el HTML parseado al contenedor principal reduce el
-                    // coste de la serializacion en perfiles largos; si no existe
-                    // (versiones antiguas de la pagina), se cae a document.body.
-                    const root = document.querySelector('main, [role="main"]') || document.body;
-                    const html = root.innerHTML;
-                    // valid codes: only those appearing in real /post/ links
-                    // (filters false positives like "code":"en_US")
-                    const validCodes = new Set();
-                    document.querySelectorAll('a[href*="/post/"]').forEach(a=>{
-                        const m=a.href.match(/\/post\/([^\/?#]+)/);
-                        if(m) validCodes.add(m[1]);
-                    });
-                    // positions of every valid code occurrence in full html
-                    const codePositions=[];
-                    for(const m of html.matchAll(/"code":"([^"]+)"/g)){
-                        if(validCodes.has(m[1])) codePositions.push({code:m[1], idx:m.index});
-                    }
-                    codePositions.sort((a,b)=>a.idx-b.idx);
-                    // GLOBAL video map: every non-empty video_versions array is
-                    // assigned to the nearest valid code AFTER it in the html.
-                    // (empirically each post's media JSON follows its code; a fixed
-                    // window around the first occurrence misses carousels/videos)
-                    const codeVideos={};
-                    const seenBase=new Set();
-                    for(const m of html.matchAll(/"video_versions":\[([^\]]*)\]/g)){
-                        if(!m[1].trim()) continue;
-                        const um=m[1].match(/"url":"([^"]+)"/);
-                        if(!um) continue;
-                        const u=um[1].replaceAll(/\\u0026/g,"&")
-                            .replaceAll(/\\u0025/g,"%").replace(/\\\//g,"/");
-                        if(!u.includes('.mp4')) continue;
-                        const base=u.split('?')[0];
-                        if(seenBase.has(base)) continue;
-                        seenBase.add(base);
-                        let owner=null;
-                        for(const cp of codePositions){
-                            if(cp.idx>=m.index && cp.idx-m.index<=80000){ owner=cp.code; break; }
-                        }
-                        if(!owner && codePositions.length){
-                            owner=codePositions[codePositions.length-1].code;
-                        }
-                        if(owner){
-                            (codeVideos[owner]=codeVideos[owner]||[]).push(u);
-                        }
-                    }
-                    const posts=[];
-                    document.querySelectorAll('time[datetime]').forEach(t=>{
-                        const a=t.closest('a[href*="/post/"]');
-                        const permalink=a?a.href:null;
-                        if(!permalink) return;
-                        const dt=t.getAttribute('datetime');
-                        let container=t;
-                        let media_urls=[];
-                        let postCode = (permalink.match(/\/post\/([^/?#]+)/) || [])[1] || "";
-                        // poster extraction per container (images + visible posters)
-                        for(let i=0;i<10 && media_urls.length==0;i++){
-                            let els=[...container.querySelectorAll('img, video, source')];
-                            media_urls=els.filter(el=>{
-                                const s=el.src||el.srcset||"";
-                                if(!s) return false;
-                                if(s.includes('t51.2885-19')) return false;
-                                // Host suffix, not substring: a substring test
-                                // accepts any host embedding the name
-                                // (instagram.evil.test). The bare ".mp4"
-                                // alternative used to be here and bypassed the
-                                // host check entirely.
-                                try{
-                                    const host=new URL(s, location.href).hostname;
-                                    return [".cdninstagram.com",".cdninstagram.net",".fbcdn.net"]
-                                        .some(d=>host===d.slice(1)||host.endsWith(d));
-                                }catch(e){ return false; }
-                            }).map(el=>el.src||el.srcset.split(' ')[0]);
-                            if(media_urls.length>0) break;
-                            container=container.parentElement;
-                            if(!container) break;
-                        }
-                        // merge globally-mapped video urls for this post
-                        if(postCode && codeVideos[postCode]){
-                            for(const u of codeVideos[postCode]) media_urls.push(u);
-                        }
-                        posts.push({permalink, datetime:dt, media_urls: [...new Set(media_urls)]});
-                    });
-                    return posts;
-                }""")
-                # Strict filter: only posts whose permalink contains /@<target>/ (exact user)
-                target_lower = username.lower()
-                data = [d for d in data if f"/@{target_lower}/" in d["permalink"].lower()]
-                # NOTE: videos are covered by the in-page global video map and the
-                # XHR response capture; per-post detail fetches were removed —
-                # post pages no longer serialize video_versions (Meta format change).
-                # deduplicate
-                new_posts = []
-                for d in data:
-                    if d["permalink"] not in seen_permalinks:
-                        seen_permalinks.add(d["permalink"])
-                        new_posts.append(d)
-                # convert to Post
-                for d in new_posts:
-                    pid = extract_post_id(d["permalink"])
-                    if not pid:
-                        continue
-                    # simple video detection; assume image otherwise
-                    medias = []
-                    for idx, u in enumerate(d["media_urls"]):
-                        from threadstractormf.downloader import is_valid_media_url
-
-                        if not is_valid_media_url(u):
-                            continue
-                        ext = _guess_ext(u)
-                        mid = pid if len(d["media_urls"]) == 1 else f"{pid}_{idx+1}"
-                        medias.append(
-                            Media(
-                                id=mid, post_id=pid, index=idx + 1,
-                                type="video" if ext == "mp4" else "image",
-                                url=u, ext=ext,
-                            )
-                        )
-                    if not medias:
-                        continue
-                    posts.append(
-                        Post(
-                            id=pid,
-                            permalink=d["permalink"],
-                            username=username,
-                            datetime_iso=d["datetime"],
-                            media=medias,
-                        )
-                    )
-                    if limit is not None and len(posts) >= limit:
-                        break
-                if limit is not None and len(posts) >= limit:
-                    reason = _LIMIT_REASON
-                    break
-                # NOTE: no early break on empty rounds here — the scroll loop
-                # already stops after 3 consecutive rounds without new renders
-            else:
-                # The loop ran its full course without a break: the ceiling is
-                # the one exit that means the timeline was cut short rather
-                # than finished.
-                reason = _CEILING_REASON
-            b.close()
-        # merge XHR-captured videos into converted posts (late posts only exist
-        # here — their media JSON is never serialized into document HTML)
-        xhr_map: dict[str, list[str]] = defaultdict(list)
-        for j in captured:
-            _walk_xhr_videos(j, xhr_map)
-        for post in posts:
-            extra = xhr_map.get(post.id, [])
-            if not extra:
-                continue
-            existing = {m.url.split("?")[0] for m in post.media}
-            for u in extra:
-                base = u.split("?")[0]
-                if base in existing:
-                    continue
-                existing.add(base)
-                ext = _guess_ext(u)
-                idx_next = len(post.media) + 1
-                post.media.append(
-                    Media(
-                        id=f"{post.id}_{idx_next}",
-                        post_id=post.id,
-                        index=idx_next,
-                        type="video" if ext == "mp4" else "image",
-                        url=u,
-                        ext=ext,
-                    )
-                )
-        if limit is not None:
-            posts = posts[:limit]
-        # repost filter already implicit: username == target (DOM filtered)
-        # `exhausted` means "we know this is everything the caller asked for",
-        # not "we read the whole profile". Only the requested limit earns that:
-        # stopping because the page stopped rendering is a heuristic, and it is
-        # the one that once returned 4 posts out of 9 in silence. The ceiling is
-        # the opposite — known truncation.
-        return DomScrape(posts=posts, exhausted=reason == _LIMIT_REASON, reason=reason)
+        """Read browser posts, preserving the patchable API method and defaults."""
+        return scrape_browser_posts(
+            self.cookies, username, limit, authenticated=authenticated,
+            require_playwright=_require_playwright,
+            scroll_wait_ms=_SCROLL_WAIT_MS, jitter_scrolls=_SCROLL_JITTER_SCROLLS,
+            ceiling_reason=_CEILING_REASON,
+            stop_rendering_reason=_STOP_RENDERING_REASON,
+            limit_reason=_LIMIT_REASON,
+        )
 
     def _walk_graphql(
         self,
@@ -1000,303 +466,36 @@ class ThreadsAPI:
         report: ScrapeReport,
         collected: list[Post],
     ) -> list[Post]:
-        """Walk the profile cursor, appending into ``collected``.
-
-        ``collected`` is passed in rather than returned so that posts parsed
-        before a mid-walk failure survive the exception: a crawl that dies on
-        page 7 still has six pages of good output, and dropping them would
-        throw away work that was already paid for.
-
-        Split out of :meth:`get_posts` so the stale-template retry can re-enter
-        it from scratch with a freshly captured template, instead of resuming a
-        walk whose cursor belongs to parameters that no longer resolve.
-
-        ``userID`` is read from the captured template rather than from the
-        profile HTML: the HTML carries several ``userID`` fields and the first
-        one is the *viewer's own* account, not the profile being read — using it
-        made every GraphQL query ask for the wrong account, which Threads
-        refuses with ``execution error``. The template's variables name the
-        account the browser actually queried, which is by construction the
-        right one.
-        """
+        """Walk GraphQL while preserving this patchable facade method."""
         template = self._ensure_template(username)
         if template is None:
-            # No template and no way to get one: the walk cannot start. Report
-            # the real reason (already warned by _ensure_template) rather than
-            # sending a request known to fail, and let the caller fall back.
             if not report.api_error:
                 report.api_error = (
                     "no GraphQL request template available and discovery is "
                     "unavailable"
                 )
             raise _NonJsonResponse(report.api_error)
-
-        # The client bakes X-FB-LSD in at construction, and the lsd it needs
-        # comes from this template — discovered *after* the first request of the
-        # process already built the client (the profile fetch runs first).
-        # Rebuilding is how the new lsd is picked up. Patching the header dict
-        # in place only worked for httpx, and CurlClient (--impersonate) has no
-        # ``headers`` at all, which raised AttributeError on the path the README
-        # recommends for the WAF.
-        #
-        # Once per walk, not per page: this used to sit inside the loop below,
-        # so a 200-page crawl paid 200 TLS handshakes for no reason.
-        #
-        # Only a client this class built is replaced. An injected one (tests, a
-        # caller supplying their own session) is left alone: discarding it would
-        # silently swap a mocked transport for a real one and send the request
-        # to the network.
+        # The owned client captured headers before template discovery: rebuild
+        # once to attach its LSD. Never replace an injected client/test mock.
         if self._client is not None and self._owns_client:
             self._client.close()
             self._client = None
-
-        target_id = template.variables.get("userID") or template.user_id or user_id
-        if not target_id:
-            raise _NonJsonResponse("could not determine the target account id")
-
-        variables = {
-            "after": None,
-            "allow_page_info_for_lox_user": False,
-            "before": None,
-            "first": _PAGE_SIZE,
-            "last": None,
-            "userID": target_id,
-        }
-        out: list[Post] = []
-        seen_ids: set[str] = set()
-        cursor: str | None = None
-        seen_cursors: set[str] = set()
-        # With a limit, never fetch more pages than could be needed.
-        # Reposts get filtered and posts are deduped, so a page can
-        # yield fewer than _PAGE_SIZE usable posts: leave headroom.
-        # _MAX_PAGES stays a hard ceiling so an absurd --limit cannot
-        # turn into an unbounded walk.
-        page_budget = _MAX_PAGES
-        if limit is not None:
-            page_budget = min(_MAX_PAGES, max(1, -(-limit // _PAGE_SIZE) + 2))
-        for _ in range(page_budget):
-            variables["after"] = cursor
-            body = build_body(template, variables)
-            resp = self._request_with_rate_limit("POST", template.endpoint, data=body)
-            report.pages_fetched += 1
-            # Threads answers 200 text/html (the web app shell) when the
-            # query is rejected — stale doc_id, a rotated __rev, a
-            # missing LSD. That used to raise inside resp.json(), get
-            # swallowed by the broad except below and surface only as
-            # "falling back to the DOM scraper", hiding the real cause.
-            # Decode defensively rather than trusting the content-type:
-            # a real GraphQL reply may omit the header, and what matters
-            # is whether the body parses as JSON at all.
-            try:
-                j = resp.json()
-            except ValueError as exc:
-                ctype = (resp.headers.get("content-type") or "no content-type")
-                report.api_error = (
-                    f"GraphQL returned {resp.status_code} {ctype.split(';')[0]} "
-                    f"instead of JSON ({exc.__class__.__name__}); "
-                    "stale doc_id or __rev"
-                )
-                raise _NonJsonResponse(report.api_error) from exc
-            if not (j.get("data") and j["data"].get("mediaData")):
-                # Distinguish "the server refused the query" from "the
-                # payload was merely partial". Threads answers a stale
-                # doc_id / rotated __rev with 200 JSON carrying
-                # errors: [{"severity": "CRITICAL", ...}] and no data —
-                # indistinguishable from an empty profile unless the
-                # errors field is inspected, which it never was.
-                errors = j.get("errors") or []
-                if errors:
-                    msgs = "; ".join(
-                        str(e.get("message", e))[:60]
-                        for e in errors[:2]
-                        if isinstance(e, dict)
-                    ) or "no detail"
-                    report.api_error = f"GraphQL returned errors: {msgs}"
-                    report.stop_reason = "the API rejected the query"
-                    # The cached template just proved it no longer
-                    # resolves. Throw it away and capture a fresh one
-                    # from the web app, then let the walk be retried by
-                    # the caller rather than dying on a stale id.
-                    self._invalidate_template()
-                    raise _StaleTemplate(report.api_error)
-                else:
-                    report.stop_reason = "mediaData absent"
-                break  # partial/absent payload: keep what we have
-
-            media_data = j["data"]["mediaData"]
-            for edge in media_data.get("edges", []) or []:
-                node = edge.get("node") or {}
-                post = _parse_post_node(node, fallback_username=username)
-                if not post:
-                    report.unparsed += 1
-                    continue
-                if exclude_reposts and post.username.lower() != username.lower():
-                    report.reposts_skipped += 1
-                    continue
-                # Guard against a cursor that loops back over edges we
-                # already emitted.
-                if post.id in seen_ids:
-                    continue
-                seen_ids.add(post.id)
-                out.append(post)
-                # Mirror into `collected` immediately: if the next request
-                # raises, this post is still real output and must not be lost.
-                collected.append(post)
-                if limit is not None and len(out) >= limit:
-                    break
-
-            if limit is not None and len(out) >= limit:
-                report.stop_reason = f"limit reached ({limit})"
-                break
-
-            # page_info parsing is defensive: a missing/renamed key
-            # must not turn into an infinite walk.
-            page_info = media_data.get("page_info") or {}
-            if not isinstance(page_info, dict) or not page_info.get("has_next_page"):
-                report.stop_reason = "the server reports no further pages"
-                break
-            next_cursor = page_info.get("end_cursor")
-            if not next_cursor or not isinstance(next_cursor, str):
-                report.stop_reason = "page_info carries no usable end_cursor"
-                break
-            if next_cursor in seen_cursors:
-                report.stop_reason = "the server repeated the cursor"
-                break  # server repeating the cursor -> stop
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
-        else:
-            report.truncated = True
-            report.stop_reason = f"page budget of {page_budget} exhausted"
-
-        if out:
-            if limit is not None:
-                out = out[:limit]
-            return out
-        return []
+        return walk_graphql(
+            template, username, user_id, limit=limit,
+            exclude_reposts=exclude_reposts, report=report, collected=collected,
+            request=self._request_with_rate_limit,
+            invalidate_template=self._invalidate_template,
+            page_size=_PAGE_SIZE, max_pages=_MAX_PAGES,
+        )
 
     def get_posts(
         self, username: str, *, limit: int | None = None, exclude_reposts: bool = True
     ) -> list[Post]:
-        username = username.lstrip("@").split("/")[0]
-        # Try GraphQL; on failure (execution error) fall back to Playwright DOM
-        # (robust for public profiles)
-        collected: list[Post] = []
-        report = ScrapeReport(limit=limit)
-        self.last_report = report
-        try:
-            # GraphQL path — minimal, falls back to DOM on failure
-            user_id = None
-            try:
-                user_id = self._resolve_user_id(username)
-            except Exception as exc:
-                # Not fatal. An unauthenticated profile page carries no
-                # userID at all (Threads renders it client-side), and this
-                # guard used to send every anonymous scrape straight to the
-                # DOM path without ever trying discovery — which *can* resolve
-                # the account on its own, because the captured variables name
-                # the profile the browser actually visited.
-                report.api_error = f"userID: {exc.__class__.__name__}"
-            try:
-                out = self._walk_graphql(
-                    username,
-                    user_id,
-                    limit=limit,
-                    exclude_reposts=exclude_reposts,
-                    report=report,
-                    collected=collected,
-                )
-            except _StaleTemplate as exc:
-                if self.stop_on_restriction:
-                    raise RuntimeError(
-                        "safe mode: GraphQL template rejected; no browser recapture"
-                    ) from exc
-                # The cached doc_id was refused. This is the whole reason
-                # the template is captured rather than hardcoded: capture a
-                # fresh one and walk again. Bounded by
-                # _MAX_TEMPLATE_ATTEMPTS — a template that fails twice is
-                # not going to fix itself.
-                _warn(
-                    "the cached GraphQL query id is no longer accepted; "
-                    "capturing the current one and retrying"
-                )
-                # Nothing was collected under the dead id, and the new walk
-                # starts from the first page, so the old list is dropped
-                # rather than merged: the ids may not even mean the same
-                # thing under a different query revision.
-                collected.clear()
-                try:
-                    out = self._walk_graphql(
-                        username,
-                        user_id,
-                        limit=limit,
-                        exclude_reposts=exclude_reposts,
-                        report=report,
-                        collected=collected,
-                    )
-                    report.api_error = ""
-                except Exception as exc:
-                    # Keep the *original* rejection as the reported cause:
-                    # "we could not rediscover a working id" is a detail of
-                    # the recovery, while "the server refused the query" is
-                    # what the user needs to read.
-                    detail = exc.__class__.__name__
-                    _warn(
-                        f"the GraphQL query is still rejected after recapture "
-                        f"({detail}); falling back"
-                    )
-                    out = []
-                    if not report.api_error:
-                        report.api_error = (
-                            "GraphQL query rejected and no replacement "
-                            "doc_id could be captured"
-                        )
-
-            if out:
-                _finish_report(report, out)
-                return out
-        except Exception as exc:
-            if self.stop_on_restriction:
-                raise
-            # The cursor walk can fail several pages in. Anything already
-            # collected is still valid output, so keep it and only fall back to
-            # the DOM scraper when we came away empty-handed.
-            if collected:
-                report.truncated = True
-                _warn(f"GraphQL pagination stopped early ({exc.__class__.__name__})")
-                _finish_report(report, collected[:limit] if limit is not None else collected)
-                return collected[:limit] if limit is not None else collected
-            detail = report.api_error or f"{exc.__class__.__name__}: {exc}"
-            _warn(
-                f"GraphQL API path unavailable ({detail}); "
-                "falling back to the Playwright scraper, which is slower."
-            )
-        if self.stop_on_restriction:
-            # Even an empty, successful API walk must not open Playwright:
-            # its network responses are not covered by check_response().
-            _finish_report(report, collected)
-            return collected
-        # Fallback DOM robusto
-        report.used_fallback = True
-        # Still pessimistic on purpose. The scroll walk can only say it stopped
-        # *rendering*, which is not proof the timeline ended — that heuristic
-        # once returned 4 posts out of 9 in silence. So truncated stays True and
-        # what changes is the reason: it now names the walk that produced the
-        # output instead of the API attempt that already handed over.
-        report.truncated = True
-        dom = coerce_dom(self._fetch_posts_via_playwright(username, limit))
-        posts = dom.posts
-        report.fallback_reason = dom.reason
-        if dom.reason:
-            report.stop_reason = dom.reason
-        if not posts:
-            # Not an exception: an empty or private profile legitimately yields
-            # nothing, and that cannot be told apart from a silent failure.
-            _warn(
-                f"no posts found for @{username}. The account may be empty or "
-                "private, or the session may lack access."
-            )
-        _finish_report(report, posts)
-        return posts
+        """Scrape the profile while keeping facade hooks and reporting intact."""
+        return scrape_posts(
+            self, username, limit=limit, exclude_reposts=exclude_reposts,
+            warn=_warn, finish_report=_finish_report, coerce_dom=coerce_dom,
+        )
 
     def close(self) -> None:
         if self._client:

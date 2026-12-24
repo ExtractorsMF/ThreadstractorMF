@@ -125,6 +125,48 @@ def test_download_403_fails_fast_without_retry(
     assert calls["n"] == 1  # permanent error: single attempt
 
 
+def test_interrupted_transfer_removes_partial_file_and_keeps_client(tmp_path: Path):
+    media = _media()
+    calls = {"n": 0}
+
+    class Response:
+        status_code = 200
+        headers = {"content-type": "video/mp4"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_bytes(self, *, chunk_size):
+            assert chunk_size == 8192
+            yield b"partial"
+            raise httpx.ReadTimeout("stream interrupted")
+
+    class Client:
+        def stream(self, method, url, *, headers):
+            calls["n"] += 1
+            return Response()
+
+        def close(self):
+            raise AssertionError("the injected client is caller-owned")
+
+    client = Client()
+    with pytest.raises(httpx.ReadTimeout, match="stream interrupted"):
+        download_media(
+            media, tmp_path, client=client, rate_limit=False,
+            stop_on_restriction=True,
+        )
+
+    assert calls["n"] == 1
+    assert not (tmp_path / "videos" / "T1.mp4").exists()
+    assert not (tmp_path / "videos" / "T1.mp4.part").exists()
+
+
 def test_backoff_schedule_is_bounded():
     # 3 attempts -> 2 sleeps (2s, 5s)
     assert len(_DOWNLOAD_BACKOFF_S) == _DOWNLOAD_ATTEMPTS - 1

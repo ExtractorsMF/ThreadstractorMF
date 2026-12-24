@@ -6,7 +6,19 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "GPL-3.0-only" }
 authors = [{ name = "ExtractorsMF" }]
-keywords = ["threads", "scraper", "downloader", "gallery-dl", "yt-dlp"]
+keywords = [
+  "threads",
+  "instagram-threads",
+  "threads-downloader",
+  "threads-media",
+  "threads-extractor",
+  "photo-downloader",
+  "video-downloader",
+  "scraper",
+  "downloader",
+  "gallery-dl",
+  "yt-dlp",
+]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
@@ -53,6 +65,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["threadstractormf"]
+
+[tool.hatch.build.targets.sdist]
+# Keep locally versioned agent skills/plans out of PyPI source distributions.
+exclude = ["/.agents"]
 
 [tool.ruff]
 line-length = 100

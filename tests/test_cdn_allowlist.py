@@ -32,6 +32,8 @@ LEGITIMATE = [
     "https://cdninstagram.com/v/t51.1/a.jpg",
     # a fully-qualified name may arrive with a trailing dot
     "https://scontent.cdninstagram.com./v/t51.1/a.jpg",
+    # An explicit standard HTTPS port should not invalidate a CDN URL.
+    "https://scontent.cdninstagram.com:443/v/t51.1/a.jpg",
 ]
 
 
@@ -63,6 +65,10 @@ ATTACKERS = [
     "https://graph.instagram.com/",
     "https://platform.instagram.com/",
     "https://www.threads.com/@user",
+    "https://scontent.cdninstagram.com:444/v/t51.1/a.jpg",
+    "https://scontent.cdninstagram.com:not-a-port/v/t51.1/a.jpg",
+    "https://user@scontent.cdninstagram.com/v/t51.1/a.jpg",
+    "ftp://scontent.cdninstagram.com/v/t51.1/a.jpg",
 ]
 
 
@@ -120,15 +126,13 @@ def test_suffixes_exclude_brand_names():
 
 
 def _embedded_js() -> str:
-    """Extract the DOM media filter from api.py."""
-    from pathlib import Path
+    """Inspect the exact JavaScript passed to Playwright by the browser fallback."""
+    from threadstractormf._internal.scrape.browser_dom_query import RENDERED_POSTS_JS
 
-    source = Path(__file__).resolve().parents[1] / "threadstractormf" / "api.py"
-    text = source.read_text()
-    start = text.find("media_urls=els.filter(el=>{")
-    assert start != -1, "the DOM filter is no longer in api.py"
-    end = text.find("}).map(el=>", start)
-    return text[start:end]
+    start = RENDERED_POSTS_JS.find("media_urls=els.filter(el=>{")
+    assert start != -1, "the DOM filter is missing from the browser query"
+    end = RENDERED_POSTS_JS.find("}).map(el=>", start)
+    return RENDERED_POSTS_JS[start:end]
 
 
 def test_embedded_js_has_no_substring_match():
@@ -157,19 +161,14 @@ def test_embedded_js_accepts_what_python_accepts():
 
     import json
 
-    # json.dumps, not repr: Python renders strings with single quotes, which is
-    # not valid JS.
+    # Run the actual browser filter, not a second implementation that could
+    # agree with Python while the shipped JS silently diverges.
+    browser_filter = _embedded_js().split("media_urls=els.filter(el=>{", 1)[1]
     program = f"""
-    const SUF = {json.dumps(list(_CDN_HOST_SUFFIXES))};
-    function filter(s) {{
-        if (s.includes('t51.2885-19')) return false;
-        try {{
-            const host = new URL(s, 'https://www.threads.com/').hostname;
-            return SUF.some(d => host === d.slice(1) || host.endsWith(d));
-        }} catch (e) {{ return false; }}
-    }}
+    const location = {{ href: 'https://www.threads.com/' }};
+    const filter = el => {{{browser_filter}}};
     const CASES = {json.dumps(LEGITIMATE + ATTACKERS)};
-    console.log(JSON.stringify(CASES.map(s => [s, filter(s)])));
+    console.log(JSON.stringify(CASES.map(s => [s, filter({{src:s}})])));
     """
     result = subprocess.run(["node", "-e", program], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

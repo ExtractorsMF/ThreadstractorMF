@@ -54,6 +54,8 @@ threadstractormf --cookies cookies.txt --dest ./dl @user
 threadstractormf --cookies-from-browser brave --dest ./dl @user
 threadstractormf --cookies cookies.txt --limit 50 --dest ./dl @user
 threadstractormf --cookies cookies.txt --get-urls --dest ./dl @user
+threadstractormf --cookies cookies.txt --include posts --exclude profile @user
+threadstractormf --cookies cookies.txt --include posts,profile --get-urls @user
 threadstractormf --version
 ```
 
@@ -62,16 +64,20 @@ threadstractormf --version
 | Module | Responsibility |
 |---|---|
 | client.py | Facade, wiring, download orchestration |
-| api.py | GraphQL walk + Playwright DOM fallback |
-| _discovery.py | Capture/cache GraphQL template |
+| api.py | Public API facade for profile and posts |
+| _internal/scrape/ | GraphQL, API transport, profile, DOM fallback and orchestration |
+| _discovery.py | Compatible template discovery and cache facade |
+| _internal/discovery/ | Request model, cache and guarded browser capture |
 | _backend.py | httpx/curl_cffi backends |
 | auth.py | Netscape/browser cookies |
 | models.py | Post/Media/Profile |
 | template.py | Filename/directory rendering |
 | rate_limit.py | Cooldowns + backoff |
 | archive.py | Download ledger |
-| downloader.py | CDN download + adoption |
-| cli.py | Typer CLI |
+| downloader.py | Public download service and archive adoption |
+| _internal/download/ | CDN URL policy, paths/filenames and streaming |
+| cli.py | Typer options and CLI entry point |
+| _internal/command/ | Content selection, cookies, destination safety, output and CLI execution |
 
 ## Docker
 
@@ -121,6 +127,9 @@ uv run mypy threadstractormf scripts
 - Browser fallback runs anonymously.
 - GraphQL doc_id is discovered, not hardcoded.
 - stdout = one line per downloaded file; diagnostics on stderr.
+- `--include/-i` and `--exclude` select `posts` and/or `profile`; `--verbose/-v`
+  writes progress to stderr. The default dry run keeps its legacy post-only
+  output; explicitly including `profile` also prints the avatar URL.
 - Do not commit secrets or personal identities.
 
 ## More details
@@ -133,4 +142,5 @@ uv run mypy threadstractormf scripts
 
 ## Status
 
-408 tests pass; ruff and mypy clean. Known gaps: duplicate summary line, library `archive` default, relay flag override, profile-pic ext derivation. See `docs/memory/state.md`.
+451 tests pass locally; ruff and mypy are clean. The architectural refactor remains
+in progress; see `.agents/plans/README.md` for completed and pending phases.

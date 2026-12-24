@@ -215,6 +215,20 @@ def test_discovery_reads_the_user_id_out_of_the_captured_variables(monkeypatch):
     assert disc.discover("user", []).user_id == "17841433958157014"
 
 
+def test_discovery_uses_its_facade_parsing_hooks(monkeypatch):
+    _fake_browser(
+        monkeypatch,
+        [("https://www.threads.com/graphql/query", _captured_body())],
+    )
+    monkeypatch.setattr(disc, "_parse_variables", lambda _raw: {"userID": "hook"})
+    monkeypatch.setattr(disc, "_extract_user_id", lambda _body: "hook")
+
+    template = disc.discover("user", [])
+
+    assert template.variables == {"userID": "hook"}
+    assert template.user_id == "hook"
+
+
 def test_discovery_survives_variables_it_cannot_parse(monkeypatch):
     """A malformed variables blob must not yield a usable template.
 

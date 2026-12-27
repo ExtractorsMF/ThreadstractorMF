@@ -227,6 +227,7 @@ def download_profile_pic(
     """Download profile pic with id f"{username}_profile"."""
     # Derivar la extension con el mismo criterio que el resto del scraper,
     # para que Media.ext y el archivo escrito coincidan.
+    from threadstractormf._internal.scrape.profile import profile_pic_id_from_url
     from threadstractormf._parsing import _guess_ext
     from threadstractormf.models import Media
 
@@ -238,6 +239,7 @@ def download_profile_pic(
         type="image",
         url=url,
         ext=ext,
+        file_id=profile_pic_id_from_url(url) or "",
     )
     # profile uses filename_template if given, else {username}_{media_id}.{ext}
     if filename_template:
@@ -249,6 +251,7 @@ def download_profile_pic(
         )
     return download_media(
         media, dest, client=client, impersonate=impersonate, limiter=limiter,
-        rate_limit=rate_limit, ledger=ledger, adopt_existing=adopt_existing,
-        stop_on_restriction=stop_on_restriction, overwrite=overwrite,
+        rate_limit=rate_limit, username=username, ledger=ledger,
+        adopt_existing=adopt_existing, stop_on_restriction=stop_on_restriction,
+        overwrite=overwrite,
     )

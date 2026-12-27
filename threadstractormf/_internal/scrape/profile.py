@@ -70,6 +70,41 @@ def valid_username(username: str) -> bool:
     return bool(username and re.fullmatch(r"[A-Za-z0-9._]+", username))
 
 
+def profile_pic_id_from_url(url: str | None) -> str | None:
+    """Best-effort stable identifier for a profile picture from its CDN URL.
+
+    Uses the CDN object basename (without extension) as a real file/media id.
+    This is stable for a given image and changes when the profile picture
+    changes. Returns a sanitized filename-safe token, or None.
+    """
+    if not url:
+        return None
+    try:
+        path = urlsplit(url).path
+    except Exception:
+        return None
+    seg = path.rsplit("/", 1)[-1]
+    if not seg:
+        return None
+    stem = seg.rsplit(".", 1)[0] if "." in seg else seg
+    # TikTok/other CDNs may append transform markers after '~' (e.g. ~tplv-...).
+    stem = stem.split("~", 1)[0]
+    # Common IG/Threads CDN pattern: <prefix>_<media-ish>_<hash>_n
+    # Prefer the longest numeric token (often the media/file id) when present.
+    parts = [p for p in stem.split("_") if p]
+    numeric = [p for p in parts if p.isdigit() and len(p) >= 8]
+    if numeric:
+        # In observed IG patterns the middle numeric token is the media id;
+        # when ambiguous, prefer the second numeric token, else the longest.
+        candidate = numeric[1] if len(numeric) >= 2 else numeric[0]
+        if candidate:
+            return candidate
+    clean = sanitize_filename(stem)
+    if len(clean) > 180:
+        clean = clean[:180].strip("_")
+    return clean or None
+
+
 def profile_html(
     username: str,
     cache: dict[str, str],
@@ -133,9 +168,15 @@ def build_profile(
     media = None
     if pic:
         stem = f"{sanitize_filename(username)}_profile"
+        file_id = profile_pic_id_from_url(pic) or ""
         media = Media(
-            id=stem, post_id=stem, index=1, type="image",
-            url=pic, ext=guess_ext(pic),
+            id=stem,
+            post_id=stem,
+            index=1,
+            type="image",
+            url=pic,
+            ext=guess_ext(pic),
+            file_id=file_id,
         )
     return Profile(
         username=username, user_id=user_id,

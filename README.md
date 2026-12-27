@@ -1,6 +1,6 @@
 # threadstractormf
 
-Hola, soy Sbtn, CEO y fundador de MFApplications. You want Threads media? Good. **threadstractormf** is the MFApplications extractor for Threads — a Python library and CLI that grabs photos, videos, and profile pics by stable `post_id`. No drama. No bloated ritual. You point it at a target, feed it cookies, and it ships files.
+Hi, I'm Sbtn, CEO and founder of MFApplications. You want Threads media? Good. **threadstractormf** is the MFApplications extractor for Threads — a Python library and CLI that grabs photos, videos, and profile pics by stable `post_id`. No drama. No bloated ritual. You point it at a target, feed it cookies, and it ships files.
 
 Part of the **ExtractorsMF / ScrapMF** family. Same family rules, same ruthless efficiency.
 

@@ -42,6 +42,8 @@ class Media(BaseModel):
         category: str = "threads",
         subcategory: str = "posts",
         date_iso: str | None = None,
+        version: str | None = None,
+        file_id: str | None = None,
     ) -> str:
         """Generate filename. If template is None uses simple post_id naming,
         otherwise gallery-dl style template."""
@@ -58,6 +60,8 @@ class Media(BaseModel):
                 extension=self.ext,
                 num=self.index,
                 date_iso=date_iso,
+                version=version or "",
+                file_id=file_id or "",
             )
         # For profile pics, id is already username_profile
         if self.post_id.endswith("_profile"):

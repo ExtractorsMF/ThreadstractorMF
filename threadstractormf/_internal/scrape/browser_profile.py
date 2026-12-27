@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, cast
 
-from threadstractormf._backend import chromium_launch_args, to_playwright_cookies
+from threadstractormf._backend import (
+    chromium_executable_path,
+    chromium_launch_args,
+    to_playwright_cookies,
+)
 from threadstractormf._internal.scrape.profile import valid_username
 
 _PROFILE_PIC_JS = """() => document.querySelector('img[src*="t51.2885-19"]')?.src
@@ -30,7 +34,9 @@ def fetch_profile_pic(
         pw = to_playwright_cookies(cookies)
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
-                headless=True, args=chromium_launch_args(),
+                headless=True,
+                args=chromium_launch_args(),
+                executable_path=chromium_executable_path(),
             )
             context = browser.new_context(
                 user_agent=(

@@ -9,7 +9,11 @@ from collections.abc import Callable
 from typing import Any, cast
 from urllib.parse import parse_qs
 
-from threadstractormf._backend import chromium_launch_args, to_playwright_cookies
+from threadstractormf._backend import (
+    chromium_executable_path,
+    chromium_launch_args,
+    to_playwright_cookies,
+)
 from threadstractormf._internal.discovery.request_template import _GRAPHQL_PATH, RequestTemplate
 
 
@@ -88,7 +92,11 @@ def capture_template(
     url = f"https://www.threads.com/@{username}/media"
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=chromium_launch_args())
+        browser = playwright.chromium.launch(
+            headless=True,
+            args=chromium_launch_args(),
+            executable_path=chromium_executable_path(),
+        )
         try:
             context = browser.new_context(
                 user_agent=user_agent, service_workers="block" if guarded else "allow"

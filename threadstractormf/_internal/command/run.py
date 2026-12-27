@@ -66,6 +66,12 @@ def _execute_scrape(
             out = scraper.download_profile_pic(
                 username, final_dest, filename_template=filename_template
             )
+            if out.status is DownloadStatus.BLOCKED:
+                err_console.print(
+                    f"[yellow]  {username}_profile blocked (403): skipped[/yellow]",
+                    soft_wrap=True,
+                )
+                raise typer.Exit(1)
             if not stop_on_restriction or out.status is DownloadStatus.DOWNLOADED:
                 console.print(f"[green]profile pic -> {out.path}[/green]", soft_wrap=True)
             return
@@ -81,9 +87,16 @@ def _execute_scrape(
                 outcome = scraper.download_profile_pic(
                     username, final_dest, filename_template=None
                 )
-                report.profile_pic = outcome.path is not None
-                if not stop_on_restriction or outcome.status is DownloadStatus.DOWNLOADED:
-                    console.print(f"  {username}_profile -> {outcome.path}", soft_wrap=True)
+                if outcome.status is DownloadStatus.BLOCKED:
+                    report.failed += 1
+                    err_console.print(
+                        f"[yellow]  {username}_profile blocked (403): skipped[/yellow]",
+                        soft_wrap=True,
+                    )
+                else:
+                    report.profile_pic = outcome.path is not None
+                    if not stop_on_restriction or outcome.status is DownloadStatus.DOWNLOADED:
+                        console.print(f"  {username}_profile -> {outcome.path}", soft_wrap=True)
             except Exception:
                 pass
         for post in posts:
@@ -108,7 +121,12 @@ def _execute_scrape(
                         adopt_existing=adopt_existing,
                     )
                     _count(outcome, report)
-                    if not stop_on_restriction or outcome.status is DownloadStatus.DOWNLOADED:
+                    if outcome.status is DownloadStatus.BLOCKED:
+                        err_console.print(
+                            f"[yellow]  {media.id} blocked (403): skipped[/yellow]",
+                            soft_wrap=True,
+                        )
+                    elif not stop_on_restriction or outcome.status is DownloadStatus.DOWNLOADED:
                         console.print(f"  {media.id} -> {outcome.path}", soft_wrap=True)
                 except Exception as exc:
                     report.failed += 1
@@ -125,5 +143,20 @@ def _execute_scrape(
     except SiteRestriction as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
+    except Exception as exc:
+        msg = str(exc)
+        if "Executable doesn't exist" in msg and "playwright" in msg.lower():
+            err_console.print(
+                "[red]Playwright browser is missing.[/red] "
+                "Threadstractor needs it for GraphQL template capture / DOM fallback.\n"
+                "Install it once with:\n"
+                "  uv run python -m playwright install chromium\n"
+                "Then retry. If you only need to load browser cookies, "
+                "use --cookies cookies.txt (or keep --cookies-from-browser, "
+                "which uses browser-cookie3).",
+                soft_wrap=True,
+            )
+            raise typer.Exit(1) from exc
+        raise
     finally:
         scraper.close()

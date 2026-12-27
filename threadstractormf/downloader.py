@@ -93,6 +93,7 @@ class DownloadStatus(str, Enum):
     DOWNLOADED = "downloaded"
     SKIPPED = "skipped"  # the ledger already had this (post_id, index)
     ADOPTED = "adopted"  # found on disk under another name
+    BLOCKED = "blocked"  # request blocked (403/429) and skip policy applied
 
 
 @dataclass(frozen=True)
@@ -220,6 +221,8 @@ def download_profile_pic(
     ledger: DownloadLedger | None = None,
     adopt_existing: bool = True,
     stop_on_restriction: bool = False,
+    overwrite: bool = False,
+    skip_on_403: bool = False,
 ) -> DownloadOutcome:
     """Download profile pic with id f"{username}_profile"."""
     # Derivar la extension con el mismo criterio que el resto del scraper,
@@ -242,10 +245,10 @@ def download_profile_pic(
             media, dest, client=client, impersonate=impersonate, limiter=limiter,
             rate_limit=rate_limit, filename_template=filename_template, username=username,
             ledger=ledger, adopt_existing=adopt_existing,
-            stop_on_restriction=stop_on_restriction,
+            stop_on_restriction=stop_on_restriction, overwrite=overwrite,
         )
     return download_media(
         media, dest, client=client, impersonate=impersonate, limiter=limiter,
         rate_limit=rate_limit, ledger=ledger, adopt_existing=adopt_existing,
-        stop_on_restriction=stop_on_restriction,
+        stop_on_restriction=stop_on_restriction, overwrite=overwrite,
     )

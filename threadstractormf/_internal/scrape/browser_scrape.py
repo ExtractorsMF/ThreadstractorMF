@@ -6,7 +6,11 @@ import random
 from collections.abc import Callable
 from typing import Any, cast
 
-from threadstractormf._backend import chromium_launch_args, to_playwright_cookies
+from threadstractormf._backend import (
+    chromium_executable_path,
+    chromium_launch_args,
+    to_playwright_cookies,
+)
 from threadstractormf._internal.scrape.browser_dom_query import RENDERED_POSTS_JS
 from threadstractormf._internal.scrape.browser_posts import (
     append_rendered_posts,
@@ -50,7 +54,11 @@ def scrape_browser_posts(
             pass
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=chromium_launch_args())
+        browser = playwright.chromium.launch(
+            headless=True,
+            args=chromium_launch_args(),
+            executable_path=chromium_executable_path(),
+        )
         context = browser.new_context(
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

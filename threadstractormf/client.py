@@ -192,7 +192,13 @@ class Threadscraper:
         return out
 
     def download_profile_pic(
-        self, username: str, dest: str | Path, *, filename_template: str | None = None
+        self,
+        username: str,
+        dest: str | Path,
+        *,
+        filename_template: str | None = None,
+        overwrite: bool = False,
+        skip_on_403: bool = False,
     ) -> DownloadOutcome:
         profile = self.get_profile(username)
         if not profile.profile_pic_url:
@@ -208,6 +214,8 @@ class Threadscraper:
             filename_template=filename_template,
             ledger=self._ledger_for(dest),
             stop_on_restriction=self.stop_on_restriction,
+            overwrite=overwrite,
+            skip_on_403=skip_on_403,
         )
 
     def close(self) -> None:

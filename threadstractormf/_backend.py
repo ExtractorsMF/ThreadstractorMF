@@ -252,6 +252,17 @@ def chromium_launch_args() -> list[str]:
     return args
 
 
+def chromium_executable_path() -> str | None:
+    """Optional system Chromium path (useful on Alpine where bundled binary may fail)."""
+    import os
+
+    return (
+        os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+        or os.environ.get("CHROMIUM_PATH")
+        or None
+    )
+
+
 def to_playwright_cookies(jar: Any) -> list[dict[str, Any]]:
     """Convert a CookieJar into the dict shape ``BrowserContext.add_cookies`` wants.
 

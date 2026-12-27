@@ -15,6 +15,8 @@ def _count(outcome: DownloadOutcome, report: ScrapeReport) -> None:
     """Tally a media outcome (the avatar is reported separately)."""
     if outcome.status is DownloadStatus.DOWNLOADED:
         report.downloaded += 1
+    elif outcome.status is DownloadStatus.BLOCKED:
+        report.failed += 1
     else:
         report.skipped += 1
 
